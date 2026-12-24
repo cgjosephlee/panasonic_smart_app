@@ -7,6 +7,7 @@ from collections import defaultdict
 from http import HTTPStatus
 import asyncio
 import logging
+import time
 
 from .exceptions import (
     PanasonicRefreshTokenNotFound,
@@ -28,6 +29,21 @@ from .const import (
     EXCEPTION_DEVICE_JP_INFO,
     EXCEPTION_DEVICE_JP_FAILED,
     DEHUMIDIFIER_COMMANDTYPES_PARAMETERS_XLATE_LOOKUP,
+    LOCAL_REDISCOVER_COOLDOWN,
+    LOCAL_REDISCOVER_INTERVAL,
+    LOCAL_SUPPORTED_DEVICE_TYPES,
+    TAISEIA_INVALID_VALUE,
+)
+from .local_discovery import (
+    match_device_for_endpoint,
+    normalize_gwid_key,
+    parse_local_devices,
+    ssdp_search,
+)
+from .taiseia import (
+    TaiSeiaClient,
+    TaiSeiaCommandRejected,
+    status_key,
 )
 from .utils import chunks
 from . import urls
@@ -78,7 +94,15 @@ def delay(func):
 
 
 class SmartApp(object):
-    def __init__(self, session, account, password, proxy=None):
+    def __init__(
+        self,
+        session,
+        account,
+        password,
+        proxy=None,
+        local_control: bool = True,
+        local_devices: dict[str, str] | str | None = None,
+    ):
         self.account = account
         self.password = password
         self._proxy = proxy
@@ -90,6 +114,133 @@ class SmartApp(object):
         # Bumped every time refresh / login has renewed the tokens
         self._auth_generation = 0
         self._auth_recovery = None
+        self._local_control = bool(local_control)
+        self._local_devices_override = parse_local_devices(local_devices)
+        self._local_clients: dict[str, TaiSeiaClient] = {}
+        self._last_local_discovery_at: float | None = None
+        self._local_rediscover_needed = False
+
+    def _is_local_supported_device(self, device: dict) -> bool:
+        try:
+            return int(device.get("DeviceType")) in LOCAL_SUPPORTED_DEVICE_TYPES
+        except (TypeError, ValueError):
+            return False
+
+    def _should_run_ssdp(self) -> bool:
+        if not self._local_control:
+            return False
+        if self._last_local_discovery_at is None:
+            return True
+        elapsed = time.monotonic() - self._last_local_discovery_at
+        if self._local_rediscover_needed and elapsed >= LOCAL_REDISCOVER_COOLDOWN:
+            return True
+        return elapsed >= LOCAL_REDISCOVER_INTERVAL
+
+    def _apply_manual_local_clients(
+        self, devices: list[dict]
+    ) -> dict[str, TaiSeiaClient]:
+        clients: dict[str, TaiSeiaClient] = {}
+        for device in devices:
+            if not self._is_local_supported_device(device):
+                continue
+            key = normalize_gwid_key(device.get("GWID", ""))
+            host = self._local_devices_override.get(key) if key else None
+            if host:
+                clients[key] = TaiSeiaClient(host, int(device["DeviceType"]))
+        return clients
+
+    async def _update_local_clients(
+        self, devices: list[dict], ssdp_hosts: set[str] | None
+    ) -> None:
+        if not self._local_control:
+            self._local_clients.clear()
+            return
+
+        devices_by_key: dict[str, dict] = {}
+        for device in devices:
+            if not self._is_local_supported_device(device):
+                continue
+            key = normalize_gwid_key(device.get("GWID", ""))
+            if key:
+                devices_by_key[key] = device
+
+        if ssdp_hosts is None:
+            clients = {
+                key: client
+                for key, client in self._local_clients.items()
+                if key in devices_by_key
+            }
+            clients.update(self._apply_manual_local_clients(devices))
+            self._local_clients = clients
+            return
+
+        self._last_local_discovery_at = time.monotonic()
+        self._local_rediscover_needed = False
+
+        clients = self._apply_manual_local_clients(devices)
+        override_hosts = {client.host for client in clients.values()}
+        candidate_hosts = sorted(ssdp_hosts - override_hosts)
+
+        async def probe_host(host: str) -> None:
+            try:
+                endpoint = await TaiSeiaClient(host, 0).fetch_device_endpoint()
+            except Exception as exception:
+                _LOGGER.debug("Local probe failed for %s: %s", host, exception)
+                return
+            matched = match_device_for_endpoint(endpoint, devices_by_key)
+            if matched is None:
+                return
+            key, device = matched
+            if key not in clients:
+                clients[key] = TaiSeiaClient(host, int(device["DeviceType"]))
+
+        if candidate_hosts:
+            await asyncio.gather(*(probe_host(host) for host in candidate_hosts))
+
+        self._local_clients = clients
+
+    def _get_local_client(self, device: dict) -> TaiSeiaClient | None:
+        if not self._local_control or not self._is_local_supported_device(device):
+            return None
+        key = normalize_gwid_key(device.get("GWID", ""))
+        return self._local_clients.get(key) if key else None
+
+    def _handle_local_failure(
+        self, device: dict, error: Exception, context: str
+    ) -> None:
+        if isinstance(error, TaiSeiaCommandRejected):
+            _LOGGER.debug(
+                "Local %s refused for '%s' (%s); falling back to cloud.",
+                context,
+                device.get("NickName"),
+                error,
+            )
+            return
+        _LOGGER.debug(
+            "Local %s failed for '%s' (%s); falling back to cloud.",
+            context,
+            device.get("NickName"),
+            error,
+        )
+        key = normalize_gwid_key(device.get("GWID", ""))
+        if key and self._local_clients.pop(key, None) is not None:
+            self._local_rediscover_needed = True
+
+    async def _fetch_device_info_local(
+        self, device: dict, options: list[str], client: TaiSeiaClient
+    ) -> dict[str, str]:
+        states = await client.fetch_all_states()
+        info: dict[str, str] = {}
+        for option in options:
+            service = int(option, 16)
+            value = states.get(service)
+            if value is not None and value != TAISEIA_INVALID_VALUE:
+                info[status_key(service)] = str(value)
+        if options and not info:
+            raise TaiSeiaCommandRejected(
+                f"None of the requested services ({', '.join(options)}) were reported locally."
+            )
+        return info
 
     async def recover_auth(self, seen_generation, refresh):
         """ Renew the tokens once for any number of concurrent callers.
@@ -268,11 +419,15 @@ class SmartApp(object):
         get_energy_report_task = asyncio.create_task(self.get_energy_report())
         get_co2_report_task = asyncio.create_task(self.get_co2_report())
         get_ref_open_door_report_task = asyncio.create_task(self.get_ref_open_door_report())
+        ssdp_task = (
+            asyncio.create_task(ssdp_search()) if self._should_run_ssdp() else None
+        )
 
         devices = await get_device_task or []
         energy_report = await get_energy_report_task
         co2_report = await get_co2_report_task
         ref_open_door_report = await get_ref_open_door_report_task
+        ssdp_hosts = await ssdp_task if ssdp_task is not None else None
 
         failed_reports = [
             name
@@ -290,6 +445,7 @@ class SmartApp(object):
             raise PanasonicIncompleteUpdate(
                 f"Report API failed during the first update ({', '.join(failed_reports)}), will retry setup"
             )
+        await self._update_local_clients(devices, ssdp_hosts)
         energy_report = energy_report or {}
         co2_report = co2_report or {}
         ref_open_door_report = ref_open_door_report or {}
@@ -336,6 +492,18 @@ class SmartApp(object):
 
             if device_type in status_code_mapping.keys():
                 status_codes = status_code_mapping[device_type]
+                local_client = self._get_local_client(device)
+                if local_client is not None:
+                    try:
+                        info = await self._fetch_device_info_local(
+                            device, status_codes, local_client
+                        )
+                        device["status"].update(info)
+                        continue
+                    except Exception as exception:
+                        self._handle_local_failure(
+                            device, exception, "get_device_info"
+                        )
                 try:
                     if rate_limited:
                         raise PanasonicExceedRateLimit
@@ -487,6 +655,38 @@ class SmartApp(object):
 
     @tryApiStatus
     async def set_command(self, auth=None, command=0, value=0, deviceId=1):
+        if deviceId == 1:
+            device = next(
+                (item for item in self._devices if item.get("Auth") == auth),
+                None,
+            )
+            local_client = (
+                self._get_local_client(device) if device is not None else None
+            )
+            if local_client is not None:
+                try:
+                    raw_command = (
+                        int(command, 0) if isinstance(command, str) else int(command)
+                    )
+                    service = raw_command & 0x7F
+                    numeric_value = int(value)
+                except (TypeError, ValueError):
+                    self._handle_local_failure(
+                        device,
+                        TaiSeiaCommandRejected(
+                            f"Command '{command}'='{value}' is not a numeric local command."
+                        ),
+                        f"set_command '{command}'",
+                    )
+                else:
+                    try:
+                        await local_client.write(service, numeric_value)
+                        return True
+                    except Exception as exception:
+                        self._handle_local_failure(
+                            device, exception, f"set_command '{command}'"
+                        )
+
         headers = {"cptoken": self._cp_token, "auth": auth}
         payload = {"DeviceID": deviceId, "CommandType": command, "Value": value}
 
