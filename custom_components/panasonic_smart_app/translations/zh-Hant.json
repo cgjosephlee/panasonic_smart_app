@@ -8,13 +8,16 @@
           "username": "Panasonic Smart App 帳號",
           "password": "Panasonic Smart App 密碼",
           "proxy": "代理伺服器（選填）",
-          "update_interval": "更新時間間隔（秒）"
+          "update_interval": "更新時間間隔（秒）",
+          "local_control": "優先使用區網控制（Local-First）",
+          "local_devices": "手動指定區網裝置對應（JSON，例如 {\"GWID\": \"192.168.1.50\"}）"
         }
       }
     },
     "error": {
       "auth": "帳號或密碼有誤。",
-      "rate_limit": "API 已達用量上限，請稍候重試一次"
+      "rate_limit": "API 已達用量上限，請稍候重試一次",
+      "invalid_local_devices": "JSON 格式錯誤，請使用 {\"GWID\": \"host\"}，且鍵值不可為空白或於主機位址包含空白字元。"
     },
     "abort": {
       "single_instance_allowed": "重複設定。僅能建立一個實例"
@@ -25,9 +28,14 @@
       "init": {
         "data": {
           "proxy": "代理伺服器（選填）",
-          "update_interval": "更新時間間隔（秒）"
+          "update_interval": "更新時間間隔（秒）",
+          "local_control": "優先使用區網控制（Local-First）",
+          "local_devices": "手動指定區網裝置對應（JSON，例如 {\"GWID\": \"192.168.1.50\"}）"
         }
       }
+    },
+    "error": {
+      "invalid_local_devices": "JSON 格式錯誤，請使用 {\"GWID\": \"host\"}，且鍵值不可為空白或於主機位址包含空白字元。"
     }
   }
 }

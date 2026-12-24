@@ -13,8 +13,11 @@ from .smartApp import SmartApp
 from .const import (
     DATA_CLIENT,
     DATA_COORDINATOR,
+    DEFAULT_LOCAL_CONTROL,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
+    CONF_LOCAL_CONTROL,
+    CONF_LOCAL_DEVICES,
     CONF_PROXY,
     CONF_UPDATE_INTERVAL,
     DEFAULT_NAME,
@@ -33,8 +36,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     username = entry.data.get(CONF_USERNAME)
     password = entry.data.get(CONF_PASSWORD)
     proxy = entry.options.get(CONF_PROXY, '')
+    local_control = entry.options.get(
+        CONF_LOCAL_CONTROL,
+        entry.data.get(CONF_LOCAL_CONTROL, DEFAULT_LOCAL_CONTROL),
+    )
+    local_devices = entry.options.get(
+        CONF_LOCAL_DEVICES,
+        entry.data.get(CONF_LOCAL_DEVICES, {}),
+    )
     session = async_get_clientsession(hass)
-    client = SmartApp(session, username, password, proxy)
+    client = SmartApp(
+        session,
+        username,
+        password,
+        proxy,
+        local_control=local_control,
+        local_devices=local_devices,
+    )
 
     _LOGGER.info("\nLoading your Panasonic devices. This may takes few minutes to complete.\n")
     await client.login()
