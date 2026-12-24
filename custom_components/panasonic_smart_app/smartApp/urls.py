@@ -36,3 +36,8 @@ def set_command():
 def refresh_token():
     url = f"{BASE_URL}/RefreshToken1"
     return url
+
+
+def get_gw_ip():
+    url = f"{BASE_URL}/UserGetGWIP"
+    return url

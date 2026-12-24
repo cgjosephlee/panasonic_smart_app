@@ -1,12 +1,16 @@
 """SSDP discovery and GWID mapping helpers for Panasonic local modules."""
 
 import asyncio
+import contextlib
+import ipaddress
 import json
 import logging
 import re
 import socket
 
 from .const import (
+    LOCAL_PORT,
+    LOCAL_PORT_PROBE_TIMEOUT,
     LOCAL_SSDP_ADDRESS,
     LOCAL_SSDP_MARKERS,
     LOCAL_SSDP_PORT,
@@ -79,6 +83,39 @@ def match_device_for_endpoint(
     if endpoint.mac and endpoint.mac in devices_by_gwid:
         return (endpoint.mac, devices_by_gwid[endpoint.mac])
     return None
+
+
+def parse_gw_ip(raw: str | None) -> str | None:
+    """Parse a plain or quoted IPv4 string from UserGetGWIP, rejecting 0.0.0.0."""
+    if not raw:
+        return None
+    text = raw.strip().strip('"').strip()
+    if not text:
+        return None
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        return None
+    return None if addr.is_unspecified else str(addr)
+
+
+async def is_local_port_open(
+    host: str,
+    port: int = LOCAL_PORT,
+    timeout: float = LOCAL_PORT_PROBE_TIMEOUT,
+) -> bool:
+    """Return True if a single TCP connection to host:port succeeds."""
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port),
+            timeout=timeout,
+        )
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    with contextlib.suppress(OSError):
+        await writer.wait_closed()
+    return True
 
 
 class _SSDPProtocol(asyncio.DatagramProtocol):

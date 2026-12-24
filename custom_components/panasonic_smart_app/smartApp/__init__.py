@@ -35,8 +35,10 @@ from .const import (
     TAISEIA_INVALID_VALUE,
 )
 from .local_discovery import (
+    is_local_port_open,
     match_device_for_endpoint,
     normalize_gwid_key,
+    parse_gw_ip,
     parse_local_devices,
     ssdp_search,
 )
@@ -196,6 +198,22 @@ class SmartApp(object):
 
         if candidate_hosts:
             await asyncio.gather(*(probe_host(host) for host in candidate_hosts))
+
+        unmatched = [
+            (key, device)
+            for key, device in devices_by_key.items()
+            if key not in clients
+        ]
+        for key, device in unmatched:
+            try:
+                ip = await self.get_gw_ip(device.get("GWID", ""))
+            except PanasonicExceedRateLimit:
+                _LOGGER.debug(
+                    "UserGetGWIP hit rate limit; skipping remaining local IP lookups."
+                )
+                break
+            if ip and await is_local_port_open(ip):
+                clients[key] = TaiSeiaClient(ip, int(device["DeviceType"]))
 
         self._local_clients = clients
 
@@ -653,6 +671,32 @@ class SmartApp(object):
 
         return report
 
+    @tryApiReport
+    async def get_gw_ip(self, gwid: str) -> str | None:
+        """Query EMS for a device's last-known LAN IPv4 address."""
+        if not gwid:
+            return None
+
+        headers = {"cptoken": self._cp_token}
+        response = await self.request(
+            method="POST",
+            headers=headers,
+            endpoint=urls.get_gw_ip(),
+            data={"GWID": gwid},
+            expect_json=False,
+        )
+        if not isinstance(response, str):
+            return None
+
+        ip = parse_gw_ip(response)
+        if ip is None and response.strip():
+            _LOGGER.debug(
+                "UserGetGWIP returned unexpected payload for %s: %r",
+                gwid,
+                response[:200],
+            )
+        return ip
+
     @tryApiStatus
     async def set_command(self, auth=None, command=0, value=0, deviceId=1):
         if deviceId == 1:
@@ -704,6 +748,7 @@ class SmartApp(object):
         params=None,
         data=None,
         log=True,
+        expect_json: bool = True,
     ):
         """Shared request method"""
 
@@ -738,17 +783,27 @@ class SmartApp(object):
                 raise PanasonicDeviceOffline(f"無法連線至裝置，將於下輪更新時重試")
 
         if response.status == HTTPStatus.OK:
-            try:
-                resp = await response.json()
+            if not expect_json:
+                resp = await response.text()
                 if log:
                     _LOGGER.debug(
                         "Succeed to access #%d API. Returned" " %d: %s",
                         request_id,
                         response.status,
-                        await response.text(),
+                        resp,
                     )
-            except:
-                resp = {}
+            else:
+                try:
+                    resp = await response.json()
+                    if log:
+                        _LOGGER.debug(
+                            "Succeed to access #%d API. Returned" " %d: %s",
+                            request_id,
+                            response.status,
+                            await response.text(),
+                        )
+                except:
+                    resp = {}
         elif response.status == HTTPStatus.EXPECTATION_FAILED:
             resp = {}
             try:
